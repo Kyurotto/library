@@ -48,3 +48,6 @@ app.*.map.json
 .widget_preview/
 # Added by code-review-graph
 .code-review-graph/
+
+# Firebase config (contains project API keys)
+android/app/google-services.json
