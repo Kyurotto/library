@@ -58,19 +58,24 @@ class _CirculationViewState extends State<CirculationView> {
     }
 
     final copy = await widget.libraryService.findCopyByCallNumber(code);
+    final book = copy == null
+        ? await widget.libraryService.findBookForCallNumber(code)
+        : null;
     if (!mounted) return;
     setState(() {
       _lookedUpCopy = copy;
-      _lookupMessage = copy == null
-          ? 'No physical copy found for "$code".'
-          : '${copy.callNumber} — ${copy.status.label} (${copy.condition})';
+      _lookupMessage = copy != null
+          ? '${copy.callNumber} — ${copy.status.label} (${copy.condition})'
+          : book != null
+              ? 'No physical copy matches "$code". "${book.title}" is in Catalog (prefix ${book.callNumberPrefix}) — generate a copy in Catalog.'
+              : 'No physical copy found for "$code". Add the book copy in Catalog first.';
     });
   }
 
   Future<void> _scanCopyLabel() async {
     final scanned = await CallNumberScannerModal.scan(context);
     if (scanned == null || scanned.isEmpty || !mounted) return;
-    _callNumberCtrl.text = scanned.toUpperCase();
+    _callNumberCtrl.text = scanned.trim();
     await _lookupCopy();
   }
 

@@ -302,3 +302,93 @@ String buildCallNumber(String prefix, int copyNumber) {
   final clean = prefix.trim().toUpperCase();
   return '$clean c.$copyNumber';
 }
+
+/// Normalizes a call number for case- and whitespace-insensitive matching.
+String normalizeCallNumber(String callNumber) => callNumber
+    .trim()
+    .replaceAll(RegExp(r'\s+'), ' ')
+    .replaceAll(RegExp(r'\.\s+'), '.')
+    .toUpperCase();
+
+final _trailingCopyNumber = RegExp(r'(?:^|\s)C\s*[.,]?\s*[0-9IL|!]+$');
+
+/// Whether a call number (or prefix) already ends with a `c.<n>` copy suffix.
+bool endsWithCopyNumber(String value) =>
+    _trailingCopyNumber.hasMatch(normalizeCallNumber(value));
+
+/// Strips a trailing `c.<n>` copy suffix, if present.
+String stripCopyNumber(String value) => normalizeCallNumber(value)
+    .replaceFirst(_trailingCopyNumber, '')
+    .trim();
+
+const _ocrConfusables = {
+  'O': '0',
+  'I': '1',
+  'L': '1',
+  'S': '5',
+  'B': '8',
+  'Z': '2',
+  'G': '6',
+};
+
+/// Comparison key that ignores spacing/punctuation and common OCR confusions.
+String callNumberMatchKey(String callNumber) {
+  final compact = normalizeCallNumber(
+    callNumber,
+  ).replaceAll(RegExp(r'[^A-Z0-9]'), '');
+  return compact.split('').map((c) => _ocrConfusables[c] ?? c).join();
+}
+
+final _copySuffix = RegExp(r'^C\s*[.,]?\s*([0-9IL|!]+)$');
+final _inlineCallNumber = RegExp(r'^(.+?)\s+C\s*[.,]?\s*([0-9IL|!]+)$');
+final _callNumberPart = RegExp(r'^[A-Z0-9.][A-Z0-9.,\-/ ]{0,15}$');
+
+String _normalizeOcrLine(String line) => normalizeCallNumber(
+  line,
+).replaceAll(RegExp(r'[.,;:]+$'), '').trim();
+
+bool _isCallNumberPart(String line) {
+  if (!_callNumberPart.hasMatch(line)) return false;
+  final tokens = line.split(' ').where((t) => t.isNotEmpty).toList();
+  if (tokens.isEmpty || tokens.length > 3) return false;
+  return tokens.every((token) {
+    final letters = token.replaceAll(RegExp(r'[^A-Z]'), '');
+    return RegExp(r'[0-9.]').hasMatch(token) || letters.length <= 3;
+  });
+}
+
+/// Extracts a call number (ending in `c.<n>`) from OCR label text.
+String? extractCallNumber(String text) {
+  final lines = text
+      .split('\n')
+      .map(_normalizeOcrLine)
+      .where((line) => line.isNotEmpty)
+      .toList();
+  for (var i = lines.length - 1; i >= 0; i--) {
+    final line = lines[i];
+    String? body;
+    String? copyRaw;
+    final inlineMatch = _inlineCallNumber.firstMatch(line);
+    if (inlineMatch != null) {
+      body = inlineMatch.group(1);
+      copyRaw = inlineMatch.group(2);
+    } else {
+      final suffixMatch = _copySuffix.firstMatch(line);
+      if (suffixMatch == null) continue;
+      copyRaw = suffixMatch.group(1);
+      final parts = <String>[];
+      for (var j = i - 1; j >= 0 && parts.length < 6; j--) {
+        if (!_isCallNumberPart(lines[j])) break;
+        parts.add(lines[j]);
+      }
+      if (parts.isEmpty) continue;
+      body = parts.reversed.join(' ');
+    }
+    final normalizedBody = normalizeCallNumber(body!);
+    if (!RegExp(r'[0-9]').hasMatch(normalizedBody)) continue;
+    if (!RegExp(r'[A-Z.]').hasMatch(normalizedBody)) continue;
+    final copyNumber = copyRaw!.replaceAll(RegExp(r'[IL|!]'), '1');
+    return '$normalizedBody c.$copyNumber';
+  }
+  return null;
+}
