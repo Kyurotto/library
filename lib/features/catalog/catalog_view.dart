@@ -1,7 +1,11 @@
+import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:library_app/core/models/app_user.dart';
 import 'package:library_app/core/models/library_models.dart';
+import 'package:library_app/core/services/catalog_transfer.dart';
 import 'package:library_app/core/services/library_service.dart';
 import 'package:library_app/core/theme/app_theme.dart';
 
@@ -24,6 +28,7 @@ class _CatalogViewState extends State<CatalogView> {
   final _searchController = TextEditingController();
   String _query = '';
   String _selectedCategory = 'All';
+  bool _transferring = false;
 
   bool get _canManageBooks =>
       widget.user.role == UserRole.librarian ||
@@ -72,7 +77,11 @@ class _CatalogViewState extends State<CatalogView> {
               children: [
                 _CatalogHeader(
                   canManageBooks: _canManageBooks,
+                  busy: _transferring,
                   onAddBook: () => _showAddBookDialog(context),
+                  onExportCsv: () => _exportCatalog(allBooks, 'csv'),
+                  onExportXlsx: () => _exportCatalog(allBooks, 'xlsx'),
+                  onImport: () => _importCatalog(allBooks),
                 ),
                 const SizedBox(height: 16),
                 TextField(
@@ -162,6 +171,116 @@ class _CatalogViewState extends State<CatalogView> {
           ),
         );
       },
+    );
+  }
+
+  void _showSnack(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _exportCatalog(List<Book> books, String format) async {
+    if (_transferring) return;
+    setState(() => _transferring = true);
+    try {
+      final isCsv = format == 'csv';
+      final bytes = isCsv
+          ? Uint8List.fromList(utf8.encode(encodeCatalogCsv(books)))
+          : encodeCatalogXlsx(books);
+      final fileName = catalogExportFileName(format);
+      final saved = await FilePicker.saveFile(
+        fileName: fileName,
+        bytes: bytes,
+        mimeType: isCsv
+            ? 'text/csv'
+            : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      if (!mounted) return;
+      if (saved != null) {
+        _showSnack('Exported ${books.length} books to $fileName.');
+      }
+    } catch (e) {
+      if (mounted) _showSnack('Export failed: $e');
+    } finally {
+      if (mounted) setState(() => _transferring = false);
+    }
+  }
+
+  Future<void> _importCatalog(List<Book> existingBooks) async {
+    if (_transferring) return;
+    setState(() => _transferring = true);
+    try {
+      final file = await FilePicker.pickFile(
+        dialogTitle: 'Import catalog (.csv or .xlsx)',
+        type: FileType.custom,
+        allowedExtensions: const ['csv', 'xlsx'],
+      );
+      if (file == null || !mounted) return;
+
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+
+      final parsed = decodeCatalogFile(file.name, bytes);
+      final plan = planCatalogImport(
+        parsed,
+        existingBooks.map((b) => b.isbn),
+      );
+
+      var imported = 0;
+      for (final row in plan.rows) {
+        await widget.libraryService.addBook(
+          title: row.title,
+          author: row.author,
+          isbn: row.isbn,
+          category: row.category,
+          callNumberPrefix: row.callNumberPrefix,
+          initialCopies: row.copies,
+          description: row.description,
+        );
+        imported++;
+      }
+      if (!mounted) return;
+
+      final parts = <String>[
+        'Imported $imported book${imported == 1 ? '' : 's'}',
+        if (plan.skippedDuplicates > 0)
+          'skipped ${plan.skippedDuplicates} duplicate(s)',
+        if (plan.errors.isNotEmpty) '${plan.errors.length} invalid row(s)',
+      ];
+      _showSnack('${parts.join(', ')}.');
+      if (plan.errors.isNotEmpty) {
+        await _showImportErrors(plan.errors);
+      }
+    } on FormatException catch (e) {
+      if (mounted) _showSnack('Import failed: ${e.message}');
+    } catch (e) {
+      if (mounted) _showSnack('Import failed: $e');
+    } finally {
+      if (mounted) setState(() => _transferring = false);
+    }
+  }
+
+  Future<void> _showImportErrors(List<String> errors) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('${errors.length} row(s) not imported'),
+        content: SizedBox(
+          width: 420,
+          child: SingleChildScrollView(
+            child: Text([
+              ...errors.take(20),
+              if (errors.length > 20) '...and ${errors.length - 20} more',
+            ].join('\n')),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -309,11 +428,19 @@ class _CatalogViewState extends State<CatalogView> {
 class _CatalogHeader extends StatelessWidget {
   const _CatalogHeader({
     required this.canManageBooks,
+    required this.busy,
     required this.onAddBook,
+    required this.onExportCsv,
+    required this.onExportXlsx,
+    required this.onImport,
   });
 
   final bool canManageBooks;
+  final bool busy;
   final VoidCallback onAddBook;
+  final VoidCallback onExportCsv;
+  final VoidCallback onExportXlsx;
+  final VoidCallback onImport;
 
   @override
   Widget build(BuildContext context) {
@@ -343,6 +470,39 @@ class _CatalogHeader extends StatelessWidget {
         ),
         if (canManageBooks) ...[
           const SizedBox(width: 12),
+          PopupMenuButton<String>(
+            tooltip: 'Import / Export catalog',
+            enabled: !busy,
+            icon: busy
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.import_export),
+            onSelected: (value) {
+              switch (value) {
+                case 'export_csv':
+                  onExportCsv();
+                case 'export_xlsx':
+                  onExportXlsx();
+                case 'import':
+                  onImport();
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'export_csv', child: Text('Export CSV')),
+              PopupMenuItem(
+                value: 'export_xlsx',
+                child: Text('Export Excel (.xlsx)'),
+              ),
+              PopupMenuItem(
+                value: 'import',
+                child: Text('Import CSV / XLSX'),
+              ),
+            ],
+          ),
+          const SizedBox(width: 8),
           FilledButton.icon(
             onPressed: onAddBook,
             icon: const Icon(Icons.add),
