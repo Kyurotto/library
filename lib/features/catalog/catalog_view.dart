@@ -222,8 +222,13 @@ class _CatalogViewState extends State<CatalogView> {
                         labelText: 'Call Number Prefix',
                         hintText: 'e.g. QA76.73 .D37',
                       ),
-                      validator: (v) =>
-                          (v == null || v.trim().isEmpty) ? 'Required' : null,
+                      validator: (v) {
+                        if (v == null || v.trim().isEmpty) return 'Required';
+                        if (endsWithCopyNumber(v)) {
+                          return 'Enter the prefix only, without the copy number (c.1)';
+                        }
+                        return null;
+                      },
                     ),
                     const SizedBox(height: 12),
                     TextFormField(

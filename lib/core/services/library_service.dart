@@ -29,6 +29,9 @@ abstract class LibraryService {
 
   Future<BookCopy?> findCopyByCallNumber(String callNumber);
 
+  /// Finds a catalog title whose prefix matches [callNumber] (copy suffix ignored).
+  Future<Book?> findBookForCallNumber(String callNumber);
+
   Future<void> borrowCopy({
     required String callNumber,
     required String studentId,
@@ -301,13 +304,34 @@ class FirestoreLibraryService implements LibraryService {
 
   @override
   Future<BookCopy?> findCopyByCallNumber(String callNumber) async {
-    final normalized = callNumber.trim().toUpperCase();
-    final snap = await _copies
-        .where('callNumber', isEqualTo: normalized)
-        .limit(1)
-        .get();
-    if (snap.docs.isEmpty) return null;
-    return BookCopy.fromMap(snap.docs.first.id, snap.docs.first.data());
+    final normalized = normalizeCallNumber(callNumber);
+    if (normalized.isEmpty) return null;
+    // shortcut: scans book_copies for normalized matching; add a normalized
+    // field + equality query if the collection grows large.
+    final snap = await _copies.get();
+    final copies = [
+      for (final doc in snap.docs) BookCopy.fromMap(doc.id, doc.data()),
+    ];
+    for (final copy in copies) {
+      if (normalizeCallNumber(copy.callNumber) == normalized) return copy;
+    }
+    final matchKey = callNumberMatchKey(callNumber);
+    for (final copy in copies) {
+      if (callNumberMatchKey(copy.callNumber) == matchKey) return copy;
+    }
+    return null;
+  }
+
+  @override
+  Future<Book?> findBookForCallNumber(String callNumber) async {
+    final prefixKey = callNumberMatchKey(stripCopyNumber(callNumber));
+    if (prefixKey.isEmpty) return null;
+    final snap = await _books.get();
+    for (final doc in snap.docs) {
+      final book = Book.fromMap(doc.id, doc.data());
+      if (callNumberMatchKey(book.callNumberPrefix) == prefixKey) return book;
+    }
+    return null;
   }
 
   @override
@@ -741,11 +765,29 @@ class LocalPreviewLibraryService implements LibraryService {
     return copy;
   }
 
+  int _findCopyIndex(String callNumber) {
+    final normalized = normalizeCallNumber(callNumber);
+    if (normalized.isEmpty) return -1;
+    final exact = _copies.indexWhere(
+      (c) => normalizeCallNumber(c.callNumber) == normalized,
+    );
+    if (exact != -1) return exact;
+    final matchKey = callNumberMatchKey(callNumber);
+    return _copies.indexWhere((c) => callNumberMatchKey(c.callNumber) == matchKey);
+  }
+
   @override
   Future<BookCopy?> findCopyByCallNumber(String callNumber) async {
-    final normalized = callNumber.trim().toUpperCase();
-    for (final copy in _copies) {
-      if (copy.callNumber.toUpperCase() == normalized) return copy;
+    final index = _findCopyIndex(callNumber);
+    return index == -1 ? null : _copies[index];
+  }
+
+  @override
+  Future<Book?> findBookForCallNumber(String callNumber) async {
+    final prefixKey = callNumberMatchKey(stripCopyNumber(callNumber));
+    if (prefixKey.isEmpty) return null;
+    for (final book in _books) {
+      if (callNumberMatchKey(book.callNumberPrefix) == prefixKey) return book;
     }
     return null;
   }
@@ -758,9 +800,7 @@ class LocalPreviewLibraryService implements LibraryService {
     required String librarianId,
     int loanDays = 7,
   }) async {
-    final normalized = callNumber.trim().toUpperCase();
-    final copyIndex =
-        _copies.indexWhere((c) => c.callNumber.toUpperCase() == normalized);
+    final copyIndex = _findCopyIndex(callNumber);
     if (copyIndex == -1) {
       throw StateError('No physical copy found for call number "$callNumber".');
     }
@@ -815,9 +855,7 @@ class LocalPreviewLibraryService implements LibraryService {
     required String librarianId,
     String conditionOnReturn = 'Good',
   }) async {
-    final normalized = callNumber.trim().toUpperCase();
-    final copyIndex =
-        _copies.indexWhere((c) => c.callNumber.toUpperCase() == normalized);
+    final copyIndex = _findCopyIndex(callNumber);
     if (copyIndex == -1) {
       throw StateError('No physical copy found for call number "$callNumber".');
     }
